@@ -7,77 +7,101 @@ interface SmoothScrollProps {
   children: ReactNode;
 }
 
-/** Provide smooth scrolling without overriding the user's motion preference. */
+const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+
+/**
+ * Resolves an in-page `href` such as `#security` to its target element.
+ * Looks the id up directly instead of treating the href as a CSS selector,
+ * so a bare `#`, an empty fragment or an id that is not a valid selector
+ * (`#1st`, `#a:b`) returns null instead of throwing.
+ */
+function findAnchorTarget(href: string): HTMLElement | null {
+  if (!href.startsWith("#") || href.length < 2) return null;
+  let id: string;
+  try {
+    id = decodeURIComponent(href.slice(1));
+  } catch {
+    return null;
+  }
+  return document.getElementById(id);
+}
+
+/**
+ * Moves keyboard focus to the section an anchor jumped to, so the next Tab
+ * continues inside it instead of going back to the link in the header.
+ */
+function focusSection(el: HTMLElement) {
+  if (!el.hasAttribute("tabindex")) el.setAttribute("tabindex", "-1");
+  el.focus({ preventScroll: true });
+}
+
+/**
+ * SmoothScroll
+ *
+ * Wraps the page in Lenis for momentum-based smooth scrolling, and routes
+ * anchor-link clicks through it so in-page jumps animate instead of
+ * snapping.
+ *
+ * Visitors who ask for reduced motion get no Lenis at all: the page scrolls
+ * natively and anchor links jump without animation (`scroll-margin-top` in
+ * globals.css keeps the heading clear of the sticky header). The setting is
+ * followed live, so turning it on or off applies without a reload.
+ */
 export function SmoothScroll({ children }: SmoothScrollProps) {
   useEffect(() => {
-    const preference = window.matchMedia("(prefers-reduced-motion: reduce)");
-    let lenis: Lenis | undefined;
-    let frame: number | undefined;
+    const reducedMotion = window.matchMedia(REDUCED_MOTION_QUERY);
+    let lenis: Lenis | null = null;
+    let frame = 0;
 
-    function tick(time: number) {
-      if (!lenis) return;
-      lenis.raf(time);
-      frame = requestAnimationFrame(tick);
+    function start() {
+      const instance = new Lenis({
+        duration: 1.2,
+        easing: (t: number) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
+        smoothWheel: true,
+        touchMultiplier: 1.5,
+      });
+      lenis = instance;
+
+      function raf(time: number) {
+        instance.raf(time);
+        frame = requestAnimationFrame(raf);
+      }
+      frame = requestAnimationFrame(raf);
     }
 
     function stop() {
-      if (frame !== undefined) cancelAnimationFrame(frame);
-      frame = undefined;
+      cancelAnimationFrame(frame);
       lenis?.destroy();
-      lenis = undefined;
+      lenis = null;
     }
 
-    function syncPreference() {
-      if (preference.matches) {
-        stop();
-      } else if (!lenis) {
-        lenis = new Lenis({
-          duration: 1.2,
-          easing: (t: number) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
-          smoothWheel: true,
-          touchMultiplier: 1.5,
-        });
-        frame = requestAnimationFrame(tick);
-      }
+    function sync() {
+      if (reducedMotion.matches) stop();
+      else if (!lenis) start();
     }
+    sync();
 
-    function handleAnchor(event: MouseEvent) {
-      if (event.defaultPrevented || event.button !== 0 || event.altKey ||
-          event.ctrlKey || event.metaKey || event.shiftKey) return;
-      const anchor = event.target instanceof Element ? event.target.closest("a") : null;
-      if (!anchor || anchor.hasAttribute("download") ||
-          (anchor.target && anchor.target !== "_self")) return;
+    function handleAnchor(e: MouseEvent) {
+      const target = e.target as HTMLElement;
+      const anchor = target.closest("a");
+      if (!anchor) return;
       const href = anchor.getAttribute("href");
-      if (!href?.startsWith("#") || href === "#") return;
-
-      let id: string;
-      try {
-        id = decodeURIComponent(href.slice(1));
-      } catch {
-        return;
-      }
-      const target = document.getElementById(id);
-      if (!target) return;
-
-      // Focus immediately so Tab continues at the destination, even while scrolling.
-      if (!target.hasAttribute("tabindex") && target.tabIndex < 0) {
-        target.setAttribute("tabindex", "-1");
-        target.addEventListener("blur", () => target.removeAttribute("tabindex"), { once: true });
-      }
-      target.focus({ preventScroll: true });
-
-      // With reduced motion, leave the fragment navigation and scrolling to the browser.
+      if (!href) return;
+      const el = findAnchorTarget(href);
+      if (!el) return;
       if (lenis) {
-        event.preventDefault();
-        lenis.scrollTo(target, { offset: -80 });
+        e.preventDefault();
+        lenis.scrollTo(el, { offset: -80 });
       }
+      // Without Lenis the browser performs the jump itself, instantly.
+      focusSection(el);
     }
 
-    syncPreference();
-    preference.addEventListener("change", syncPreference);
+    reducedMotion.addEventListener("change", sync);
     document.addEventListener("click", handleAnchor);
+
     return () => {
-      preference.removeEventListener("change", syncPreference);
+      reducedMotion.removeEventListener("change", sync);
       document.removeEventListener("click", handleAnchor);
       stop();
     };
